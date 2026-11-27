@@ -1,3 +1,6 @@
+import json
+import os
+import time
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -6,6 +9,22 @@ st.set_page_config(
     page_icon="🌿",
     layout="wide",
 )
+
+STATE_FILE = "ekoskor_state.json"
+TARIFF_TL_PER_KWH = 4.5
+CO2_KG_PER_KWH = 0.44
+
+DEFAULT_NAMES_BY_ID = {
+    "ac": "Klima",
+    "pc": "Oyun Konsolu / PC",
+    "airfryer": "Airfryer",
+    "kettle": "Su Isıtıcı",
+    "dishwasher": "Bulaşık Makinesi",
+    "dryer": "Kurutma / Çamaşır",
+    "fridge": "Buzdolabı",
+    "tv": "Akıllı TV",
+    "lights": "Oda Aydınlatması",
+}
 
 # --- EV TİPLERİ (KAÇ + KAÇ) ---
 HOME_TYPES = {
@@ -78,14 +97,105 @@ MENU_SECTIONS = [
     "Bütçe Uyarısı",
     "Rozetler & Hedefler",
     "Güç Tüketim Grafiği",
+    "Normal Düzey Ayarları",
 ]
 
+
+def normalize_device_name(dev: dict) -> str:
+    dev_id = str(dev.get("id") or "")
+    watts_val = dev.get("watts")
+    if dev_id == "fridge" or watts_val == 160:
+        dev["name"] = "Buzdolabı"
+        return "Buzdolabı"
+    raw_name = str(dev.get("name") or "").strip()
+    if raw_name:
+        dev["name"] = raw_name
+        return raw_name
+    fallback = DEFAULT_NAMES_BY_ID.get(dev_id, "Cihaz")
+    dev["name"] = fallback
+    return fallback
+
+
+def default_normal_ids_for_home(home_label: str) -> list:
+    normal_map = LIFE_SCENARIOS["Normal Düzey"]
+    return [d["id"] for d in HOME_TYPES[home_label] if normal_map.get(d["id"], False)]
+
+
+def load_persisted_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_persisted_state():
+    for dev in st.session_state.devices:
+        normalize_device_name(dev)
+    payload = {
+        "home_type": st.session_state.home_type,
+        "devices": st.session_state.devices,
+        "saving_used_count": st.session_state.saving_used_count,
+        "monthly_budget_tl": st.session_state.monthly_budget_tl,
+        "selected_scenario": st.session_state.selected_scenario,
+        "custom_normal_ids_by_home": st.session_state.custom_normal_ids_by_home,
+        "scenario_seconds": st.session_state.scenario_seconds,
+        "scenario_watt_samples": st.session_state.scenario_watt_samples,
+        "last_tick_ts": st.session_state.last_tick_ts,
+    }
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
 # --- SESSION STATE BAŞLATMA ---
+persisted = load_persisted_state()
+now_ts = time.time()
+
 if "home_type" not in st.session_state:
-    st.session_state.home_type = "3+1"
+    ht = persisted.get("home_type", "3+1")
+    st.session_state.home_type = ht if ht in HOME_TYPES else "3+1"
 
 if "devices" not in st.session_state:
-    st.session_state.devices = [d.copy() for d in HOME_TYPES["3+1"]]
+    saved_devs = persisted.get("devices")
+    if isinstance(saved_devs, list) and len(saved_devs) > 0:
+        for item in saved_devs:
+            normalize_device_name(item)
+        st.session_state.devices = saved_devs
+    else:
+        st.session_state.devices = [d.copy() for d in HOME_TYPES[st.session_state.home_type]]
+else:
+    for item in st.session_state.devices:
+        normalize_device_name(item)
+
+if "custom_normal_ids_by_home" not in st.session_state:
+    saved_norm = persisted.get("custom_normal_ids_by_home", {})
+    st.session_state.custom_normal_ids_by_home = {
+        ht: (saved_norm[ht] if ht in saved_norm else default_normal_ids_for_home(ht))
+        for ht in HOME_TYPES.keys()
+    }
+
+if "scenario_seconds" not in st.session_state:
+    base_secs = {name: 0.0 for name in LIFE_SCENARIOS.keys()}
+    saved_secs = persisted.get("scenario_seconds", {})
+    for k in base_secs:
+        if k in saved_secs:
+            base_secs[k] = float(saved_secs[k])
+    st.session_state.scenario_seconds = base_secs
+
+if "scenario_watt_samples" not in st.session_state:
+    base_samples = {name: [0.0, 0.0] for name in LIFE_SCENARIOS.keys()}
+    saved_samples = persisted.get("scenario_watt_samples", {})
+    for k in base_samples:
+        if k in saved_samples and isinstance(saved_samples[k], list) and len(saved_samples[k]) == 2:
+            base_samples[k] = [float(saved_samples[k][0]), float(saved_samples[k][1])]
+    st.session_state.scenario_watt_samples = base_samples
 
 if "last_saving_log" not in st.session_state:
     st.session_state.last_saving_log = []
@@ -94,32 +204,116 @@ if "previous_snapshot" not in st.session_state:
     st.session_state.previous_snapshot = None
 
 if "saving_used_count" not in st.session_state:
-    st.session_state.saving_used_count = 0
+    st.session_state.saving_used_count = int(persisted.get("saving_used_count", 0))
 
 if "monthly_budget_tl" not in st.session_state:
-    st.session_state.monthly_budget_tl = 1500
+    st.session_state.monthly_budget_tl = int(persisted.get("monthly_budget_tl", 1500))
 
 if "selected_scenario" not in st.session_state:
-    st.session_state.selected_scenario = "Normal Düzey"
+    sc = persisted.get("selected_scenario", "Normal Düzey")
+    st.session_state.selected_scenario = sc if sc in LIFE_SCENARIOS else "Normal Düzey"
+
+if "last_tick_ts" not in st.session_state:
+    st.session_state.last_tick_ts = float(persisted.get("last_tick_ts", now_ts))
+
+
+def accrue_elapsed_time(current_ts: float | None = None):
+    if current_ts is None:
+        current_ts = time.time()
+    elapsed = max(0.0, current_ts - st.session_state.last_tick_ts)
+    st.session_state.last_tick_ts = current_ts
+
+    active_sc = st.session_state.selected_scenario
+    if active_sc not in st.session_state.scenario_seconds:
+        active_sc = "Normal Düzey"
+        st.session_state.selected_scenario = active_sc
+
+    current_w = float(sum(d["watts"] for d in st.session_state.devices if d["active"]))
+    if elapsed > 0.0:
+        st.session_state.scenario_seconds[active_sc] += elapsed
+        w_sum, t_sum = st.session_state.scenario_watt_samples[active_sc]
+        st.session_state.scenario_watt_samples[active_sc] = [w_sum + current_w * elapsed, t_sum + elapsed]
+
+
+accrue_elapsed_time(now_ts)
+
+
+def format_duration(seconds: float) -> str:
+    sec_int = max(0, int(round(seconds)))
+    hours = sec_int // 3600
+    minutes = (sec_int % 3600) // 60
+    secs = sec_int % 60
+    if hours > 0:
+        return f"{hours} sa {minutes} dk {secs} sn"
+    if minutes > 0:
+        return f"{minutes} dk {secs} sn"
+    return f"{secs} sn"
+
+
+def get_normal_active_ids() -> set:
+    ht = st.session_state.home_type
+    ids = st.session_state.custom_normal_ids_by_home.get(ht)
+    if not ids:
+        ids = default_normal_ids_for_home(ht)
+        st.session_state.custom_normal_ids_by_home[ht] = ids
+    return set(ids)
+
+
+def apply_normal_profile_to_devices():
+    normal_ids = get_normal_active_ids()
+    for dev in st.session_state.devices:
+        if dev["id"] in normal_ids:
+            dev["active"] = True
+        elif dev["id"] in LIFE_SCENARIOS["Normal Düzey"]:
+            dev["active"] = False
 
 
 def load_home_type(new_home_type: str):
+    accrue_elapsed_time()
     st.session_state.home_type = new_home_type
     st.session_state.devices = [d.copy() for d in HOME_TYPES[new_home_type]]
+    for item in st.session_state.devices:
+        normalize_device_name(item)
     st.session_state.previous_snapshot = None
     st.session_state.last_saving_log = []
     st.session_state.selected_scenario = "Normal Düzey"
+    apply_normal_profile_to_devices()
+    save_persisted_state()
 
 
 def apply_life_scenario(scenario_name: str):
+    accrue_elapsed_time()
     st.session_state.selected_scenario = scenario_name
-    mapping = LIFE_SCENARIOS.get(scenario_name, {})
-    for dev in st.session_state.devices:
-        if dev["id"] in mapping:
-            dev["active"] = mapping[dev["id"]]
+    if scenario_name == "Normal Düzey":
+        apply_normal_profile_to_devices()
+    else:
+        mapping = LIFE_SCENARIOS.get(scenario_name, {})
+        for dev in st.session_state.devices:
+            if dev["id"] in mapping:
+                dev["active"] = mapping[dev["id"]]
+    save_persisted_state()
+
+
+def save_custom_normal_settings(selected_ids: list):
+    accrue_elapsed_time()
+    st.session_state.custom_normal_ids_by_home[st.session_state.home_type] = list(selected_ids)
+    if st.session_state.selected_scenario == "Normal Düzey":
+        apply_normal_profile_to_devices()
+    save_persisted_state()
+    st.toast("Kişisel Normal Düzey ayarların kaydedildi!")
+
+
+def reset_tracking_data():
+    now_t = time.time()
+    st.session_state.last_tick_ts = now_t
+    st.session_state.scenario_seconds = {name: 0.0 for name in LIFE_SCENARIOS.keys()}
+    st.session_state.scenario_watt_samples = {name: [0.0, 0.0] for name in LIFE_SCENARIOS.keys()}
+    save_persisted_state()
+    st.toast("Süre ve aylık fatura ölçümü sıfırlandı.")
 
 
 def apply_saving_mode():
+    accrue_elapsed_time()
     st.session_state.previous_snapshot = [d.copy() for d in st.session_state.devices]
     logs = []
 
@@ -134,33 +328,41 @@ def apply_saving_mode():
 
     for dev in targets_to_turn_off:
         target = next(d for d in st.session_state.devices if d["id"] == dev["id"])
+        dev_title = normalize_device_name(target)
         old_w = target["watts"]
         target["active"] = False
-        logs.append(f"**{target['name']}** kapatıldı ({old_w}W → 0W, **-{old_w}W**)")
+        logs.append(f"**{dev_title}** kapatıldı ({old_w}W → 0W, **-{old_w}W**)")
 
     st.session_state.last_saving_log = logs
     if logs:
         st.session_state.saving_used_count += 1
+    save_persisted_state()
 
 
 def undo_saving_mode():
     if st.session_state.previous_snapshot is not None:
+        accrue_elapsed_time()
         st.session_state.devices = [d.copy() for d in st.session_state.previous_snapshot]
+        for item in st.session_state.devices:
+            normalize_device_name(item)
         st.session_state.previous_snapshot = None
         st.session_state.last_saving_log = []
+        save_persisted_state()
 
 
 def toggle_device(dev_index: int):
+    accrue_elapsed_time()
     st.session_state.devices[dev_index]["active"] = not st.session_state.devices[dev_index]["active"]
+    save_persisted_state()
 
 
 def calculate_normal_baseline_watts(current_devices: list) -> int:
-    normal_map = LIFE_SCENARIOS["Normal Düzey"]
+    normal_ids = get_normal_active_ids()
     base_watts = 0
     for dev in current_devices:
         dev_id = dev["id"]
-        if dev_id in normal_map:
-            if normal_map[dev_id]:
+        if dev_id in LIFE_SCENARIOS["Normal Düzey"]:
+            if dev_id in normal_ids:
                 base_watts += dev["watts"]
         elif dev["active"]:
             base_watts += dev["watts"]
@@ -193,13 +395,27 @@ with st.sidebar:
         value=int(st.session_state.monthly_budget_tl),
         step=100,
     )
-    st.session_state.monthly_budget_tl = budget_val
+    if budget_val != st.session_state.monthly_budget_tl:
+        st.session_state.monthly_budget_tl = budget_val
+        save_persisted_state()
+
+    st.divider()
+    st.caption("⏱️ Canlı Süre Takibi")
+    st.caption(
+        f"Toplam Ölçülen Süre: **{format_duration(sum(st.session_state.scenario_seconds.values()))}**"
+    )
+    st.button(
+        "🗑️ Süre Ölçümünü Sıfırla",
+        use_container_width=True,
+        on_click=reset_tracking_data,
+    )
 
 show_ecosystem = selected_section in ("Tümü", "Ekosistem & Tasarruf")
 show_devices = selected_section in ("Tümü", "Cihaz Listesi")
 show_budget_alert = selected_section in ("Tümü", "Bütçe Uyarısı")
 show_badges = selected_section in ("Tümü", "Rozetler & Hedefler")
 show_chart = selected_section in ("Tümü", "Güç Tüketim Grafiği")
+show_normal_settings = selected_section in ("Tümü", "Normal Düzey Ayarları")
 
 
 # --- HESAPLAMALAR ---
@@ -211,13 +427,23 @@ ratio = min(total_watts / max_watts, 1.0)
 eco_score = int(round((1.0 - ratio ** 0.75) * 100))
 eco_score = max(5, min(100, eco_score))
 
-tariff_tl_per_kwh = 4.5
-hourly_cost_tl = (total_watts / 1000.0) * tariff_tl_per_kwh
-estimated_monthly_tl = hourly_cost_tl * 6.0 * 30.0
-daily_co2_kg = (total_watts * 6.0 / 1000.0) * 0.44
+total_tracked_sec = sum(st.session_state.scenario_seconds.values())
+if total_tracked_sec > 0.0:
+    weighted_avg_watts = 0.0
+    for sc_name, sec_val in st.session_state.scenario_seconds.items():
+        if sec_val > 0.0:
+            w_sum, t_sum = st.session_state.scenario_watt_samples.get(sc_name, [0.0, 0.0])
+            sc_avg_w = (w_sum / t_sum) if t_sum > 0.0 else float(total_watts)
+            weighted_avg_watts += sc_avg_w * (sec_val / total_tracked_sec)
+else:
+    weighted_avg_watts = float(total_watts)
 
-normal_monthly_tl = ((normal_watts / 1000.0) * tariff_tl_per_kwh) * 6.0 * 30.0
-normal_daily_co2_kg = (normal_watts * 6.0 / 1000.0) * 0.44
+monthly_kwh_from_tracking = (weighted_avg_watts / 1000.0) * 24.0 * 30.0
+estimated_monthly_tl = monthly_kwh_from_tracking * TARIFF_TL_PER_KWH
+daily_co2_kg = (weighted_avg_watts * 24.0 / 1000.0) * CO2_KG_PER_KWH
+
+normal_monthly_tl = ((normal_watts / 1000.0) * 24.0 * 30.0) * TARIFF_TL_PER_KWH
+normal_daily_co2_kg = (normal_watts * 24.0 / 1000.0) * CO2_KG_PER_KWH
 
 watt_diff = normal_watts - total_watts
 monthly_tl_diff = normal_monthly_tl - estimated_monthly_tl
@@ -376,13 +602,14 @@ def render_devices_panel():
     st.subheader("🔌 Cihaz Listesi")
 
     for idx, dev in enumerate(st.session_state.devices):
+        dev_name = normalize_device_name(dev)
         row_c1, row_c2 = st.columns([1.45, 0.75])
         with row_c1:
             if dev["active"]:
-                st.markdown(f"**{dev['name']}** — **{dev['watts']} W**")
+                st.markdown(f"**{dev_name}** — **{dev['watts']} W**")
                 st.caption(f"Durum: Açık • Tasarruf: {dev['action_label']}")
             else:
-                st.markdown(f"**{dev['name']}** — ~~{dev['watts']} W~~")
+                st.markdown(f"**{dev_name}** — ~~{dev['watts']} W~~")
                 st.caption("Durum: Kapalı")
 
         with row_c2:
@@ -406,6 +633,7 @@ def render_devices_panel():
 
         if submitted:
             if new_name.strip():
+                accrue_elapsed_time()
                 new_id = f"custom_{len(st.session_state.devices) + 1}_{new_name.strip().lower().replace(' ', '_')}"
                 st.session_state.devices.append(
                     {
@@ -417,8 +645,64 @@ def render_devices_panel():
                         "action_label": "Kapatıldı",
                     }
                 )
+                save_persisted_state()
             else:
                 st.warning("Lütfen bir cihaz adı gir.")
+
+
+def render_normal_settings_section():
+    st.markdown("### ⚙️ Normal Düzey Ayarları")
+    st.caption(
+        f"**Cihaz Listesi**'ndeki cihazlar burada listelenir. **{st.session_state.home_type}** ev planında "
+        "normal zamanda açık kalmasını istediğin cihazları seçip kaydedebilirsin."
+    )
+
+    current_normal_ids = get_normal_active_ids()
+    selected_ids = []
+
+    cols = st.columns(2)
+    for idx, dev in enumerate(st.session_state.devices):
+        dev_name = normalize_device_name(dev)
+        with cols[idx % 2]:
+            checked = st.checkbox(
+                f"{dev_name} — {dev['watts']} W",
+                value=(dev["id"] in current_normal_ids),
+                key=f"norm_chk_{st.session_state.home_type}_{dev['id']}_{idx}",
+            )
+            if checked:
+                selected_ids.append(dev["id"])
+
+    st.button(
+        "💾 Normal Düzey Ayarlarımı Kaydet",
+        type="primary",
+        on_click=save_custom_normal_settings,
+        args=(selected_ids,),
+    )
+
+
+def render_duration_summary():
+    st.markdown("### ⏱️ Yaşam Durumu Süre Takibi & 1 Aylık Fatura")
+    st.caption(
+        "Uygulama açık kaldıkça hangi durumda ne kadar süre geçirdiğini ölçer; "
+        "bu süre dağılımına göre 30 günlük (720 saat) ağırlıklı ortalama güç ve fatura hesaplar."
+    )
+
+    rows = []
+    for sc_name in LIFE_SCENARIOS.keys():
+        sec_val = st.session_state.scenario_seconds.get(sc_name, 0.0)
+        w_sum, t_sum = st.session_state.scenario_watt_samples.get(sc_name, [0.0, 0.0])
+        avg_w = (w_sum / t_sum) if t_sum > 0.0 else 0.0
+        share_pct = (sec_val / total_tracked_sec * 100.0) if total_tracked_sec > 0.0 else 0.0
+        rows.append(
+            {
+                "Yaşam Durumu": sc_name,
+                "Geçen Süre": format_duration(sec_val),
+                "Süre Payı": f"%{share_pct:.1f}",
+                "Ort. Güç": f"{avg_w:.0f} W",
+            }
+        )
+
+    st.table(rows)
 
 
 # --- ÜST BAŞLIK ---
@@ -426,7 +710,7 @@ st.title("🌿 Ekoskor — Canlı Enerji Ekosistemi")
 st.caption(
     f"Aktif Ev Tipi: **{st.session_state.home_type}** • "
     f"Yaşam Durumu: **{st.session_state.selected_scenario}** • "
-    f"Normal Düzey Baz Güç: **{normal_watts} W** • "
+    f"Kişisel Normal Düzey: **{normal_watts} W** • "
     f"Bölüm: **{selected_section}**"
 )
 
@@ -444,43 +728,42 @@ for idx, sc_name in enumerate(sc_names):
             args=(sc_name,),
         )
 
-# Normal Düzey harici senaryolarda kâr / zarar bilgilendirmesi
 if st.session_state.selected_scenario != "Normal Düzey":
     if watt_diff > 0:
         st.success(
             f"💚 **Normal Düzeye Göre Kârdesiniz ({st.session_state.selected_scenario}):** "
-            f"Normal düzeye ({normal_watts} W) göre **{watt_diff} W** daha az güç çekiliyor — "
+            f"Kişisel normal düzeyinize ({normal_watts} W) göre **{watt_diff} W** daha az güç çekiliyor — "
             f"tahmini aylık **{monthly_tl_diff:,.0f} ₺** kâr ve günlük **{co2_diff:.2f} kg CO2** tasarrufu sağlıyorsunuz."
         )
     elif watt_diff < 0:
         st.warning(
             f"📉 **Normal Düzeye Göre Zarardasınız ({st.session_state.selected_scenario}):** "
-            f"Normal düzeye ({normal_watts} W) göre **{abs(watt_diff)} W** daha fazla güç çekiliyor — "
+            f"Kişisel normal düzeyinize ({normal_watts} W) göre **{abs(watt_diff)} W** daha fazla güç çekiliyor — "
             f"tahmini aylık **{abs(monthly_tl_diff):,.0f} ₺** zarar ve günlük **{abs(co2_diff):.2f} kg CO2** ek salım oluşuyor."
         )
     else:
         st.info(
             f"⚖️ **Normal Düzeyle Aynı Tüketim ({st.session_state.selected_scenario}):** "
-            f"Anlık güç ({total_watts} W), Normal Düzey baz gücüyle eşit."
+            f"Anlık güç ({total_watts} W), kişisel normal düzeyinizle eşit."
         )
 
 # Üst metrikler
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Anlık Güç", f"{total_watts} W")
 m2.metric("Eko-Skor", f"{eco_score} / 100")
-m3.metric("Tahmini Aylık Fatura", f"{estimated_monthly_tl:,.0f} ₺")
+m3.metric("Tahmini 1 Aylık Fatura", f"{estimated_monthly_tl:,.0f} ₺", delta=f"Ort. {weighted_avg_watts:.0f} W")
 m4.metric("Tahmini Günlük CO2", f"{daily_co2_kg:.2f} kg")
 
 if show_budget_alert:
     diff_tl = estimated_monthly_tl - st.session_state.monthly_budget_tl
     if diff_tl > 0:
         st.warning(
-            f"⚠️ **Bütçe Uyarısı:** Bu hızla gidersen ay sonu tahmini faturan **{estimated_monthly_tl:,.0f} TL** "
+            f"⚠️ **Bütçe Uyarısı:** Ölçülen kullanım hızıyla ay sonu tahmini faturan **{estimated_monthly_tl:,.0f} TL** "
             f"(**{diff_tl:,.0f} TL aşım**). Bütçen: {st.session_state.monthly_budget_tl:,.0f} TL."
         )
     else:
         st.success(
-            f"✅ **Bütçe Hedefte:** Ay sonu tahmini faturan **{estimated_monthly_tl:,.0f} TL** — "
+            f"✅ **Bütçe Hedefte:** Ölçülen kullanım hızıyla ay sonu tahmini faturan **{estimated_monthly_tl:,.0f} TL** — "
             f"bütçenin **{abs(diff_tl):,.0f} TL** altında kalıyorsun."
         )
 
@@ -526,11 +809,13 @@ def render_ecosystem_section():
         for item in st.session_state.last_saving_log:
             st.markdown(f"* {item}")
 
+    render_duration_summary()
+
 
 def render_badges_section():
     st.markdown("### 🏆 Rozetler & Hedefler")
     ac_device = next(
-        (d for d in st.session_state.devices if "klima" in d["name"].lower() or d["id"] == "ac"),
+        (d for d in st.session_state.devices if "klima" in normalize_device_name(d).lower() or d["id"] == "ac"),
         None,
     )
     ac_friendly = (ac_device is None) or (not ac_device["active"]) or (ac_device["watts"] <= 700)
@@ -559,7 +844,7 @@ def render_badges_section():
 def render_chart_section(height: int = 260):
     st.markdown("### 📊 Cihaz Bazlı Güç Tüketimi (Watt)")
     chart_data = {
-        d["name"]: (d["watts"] if d["active"] else 0)
+        normalize_device_name(d): (d["watts"] if d["active"] else 0)
         for d in st.session_state.devices
     }
     st.bar_chart(chart_data, height=height)
@@ -573,6 +858,7 @@ if selected_section == "Tümü":
         render_ecosystem_section()
         render_badges_section()
         render_chart_section(height=260)
+        render_normal_settings_section()
 
     with right_col:
         render_devices_panel()
@@ -586,3 +872,5 @@ else:
         render_badges_section()
     if show_chart:
         render_chart_section(height=320)
+    if show_normal_settings:
+        render_normal_settings_section()
